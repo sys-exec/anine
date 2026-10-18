@@ -2660,26 +2660,36 @@ def render_md(text, width):
     for raw in text.split("\n"):
         st = raw.strip()
         if st.startswith("```"):
+            bw = max(12, min(width, 72))
             if not in_code:
                 in_code = True
-                lines.append([(st[3:].strip() or "code", "codeborder")])
+                lang = st[3:].strip() or "code"
+                lines.append([("╭─ ", "codeborder"), (lang, "accent"), (" " + "─" * max(2, bw - len(lang) - 5), "codeborder")])
             else:
                 in_code = False
+                lines.append([("╰" + "─" * (bw - 2), "codeborder")])
             continue
         if in_code:
-            lines += wrap_line([(raw.replace("\t", "    "), "codeblock")], width)
+            for ln in wrap_line([(raw.replace("\t", "    "), "codeblock")], width - 2, ""):
+                lines.append([("│ ", "codeborder")] + ln)
             continue
         h = re.match(r"^(#{1,6})\s+(.*)", raw)
+        q = re.match(r"^\s*>\s?(.*)", raw)
         b = re.match(r"^(\s*)([-*•]|\d+[.)])\s+(.*)", raw)
         if h:
-            lines.append([(h.group(2), "h")])
+            if len(h.group(1)) <= 2 and lines:
+                lines.append([])
+            lines.append([("▍", "accent"), (h.group(2), "h" if len(h.group(1)) <= 2 else "accent")])
+        elif q:
+            for ln in wrap_line(inline_segs(q.group(1), "dim"), width - 2):
+                lines.append([("▎ ", "codeborder")] + ln)
         elif b:
             mark = "•" if b.group(2) in "-*•" else b.group(2)
             ind = len(b.group(1))
             lines += wrap_line([(" " * ind + mark + " ", "accent")] + inline_segs(b.group(3)),
                                width, " " * (ind + len(mark) + 1))
         elif re.match(r"^\s*([-*_])\1{2,}\s*$", raw):
-            lines.append([("─" * min(width, 40), "sep")])
+            lines.append([("─" * min(width, 48), "sep")])
         elif not st:
             lines.append([])
         else:
@@ -2693,15 +2703,15 @@ LOGO = ["┌─┐┌┐┌┬┌┐┌┌─┐", "├─┤││││││�
 def banner_lines():
     sb = sandbox_on()
     ls = [[]]
+    tag = ["local AI assistant", "for your terminal", f"v{VERSION}"]
     for i, l in enumerate(LOGO):
-        ls.append([("   " + l, f"g{i + 1}")])
-    ls.append([("   your local AI assistant for the terminal  ", "dim"), (f"v{VERSION}", "accent")])
+        ls.append([("  ", "text"), (l, f"g{i + 1}"), ("   ", "text"), (tag[i], "accent" if i == 2 else "dim")])
     ls.append([])
-    ls.append([("   model ", "dim"), (S.model, "accent"), ("   sandbox ", "dim"),
-               ("on" if sb else "OFF", "ok" if sb else "err"), ("   home ", "dim"), (S.home, "accent"),
-               ("   net ", "dim"), ("on" if S.net else "off", "accent"),
-               ("   act ", "dim"), ("text" if S.text else "native", "accent")])
-    ls.append([("   try  ", "dim"), ("/explain @file", "code"), ("  ", "dim"), ("/review @.", "code"), ("  ", "dim"),
+    pill = lambda k, v, vk="accent": [("  " + k + " ", "dim"), (v, vk)]
+    ls.append(pill("model", S.model) + pill("sandbox", "on" if sb else "OFF", "ok" if sb else "err")
+              + pill("home", S.home) + pill("net", "on" if S.net else "off"))
+    ls.append([("  ╌" * 1, "sep"), ("╌" * 34, "sep")])
+    ls.append([("  try ", "dim"), ("/explain @file", "code"), ("  ", "dim"), ("/review @.", "code"), ("  ", "dim"),
                ("/help", "code"), ("  ", "dim"), ("Ctrl-O", "code"), (" models", "dim")])
     ls.append([])
     return ls
@@ -2711,7 +2721,7 @@ def render_tool(b, w):
     res = b["res"]
     st = tool_status(res)
     icon = {"ok": "✔", "err": "✘", "warn": "⊘"}[st]
-    head = [("  " + icon + " ", st), (b["name"], "tool"), ("  " + b.get("args", ""), "dim")]
+    head = [("  ╭ ", "codeborder"), (icon + " ", st), (b["name"], "tool"), ("  " + b.get("args", ""), "dim")]
     lines = wrap_line(head, w)[:1]
     body, sect = [], "out"
     for l in res.splitlines():
@@ -2736,10 +2746,11 @@ def render_tool(b, w):
             key = "add"
         elif l.startswith("-") and plain_tool:
             key = "del"
-        lines.append([("    ", "text"), (l, key)])
+        lines.append([("  │ ", "codeborder"), (l, key)])
     if len(body) > 10:
-        lines.append([("    ", "text"), (f"… {len(body) - 10} more lines  (/out shows all, /copy out copies it)", "dim")])
-    return lines
+        lines.append([("  │ ", "codeborder"), (f"… {len(body) - 10} more lines  (/out shows all, /copy out copies it)", "dim")])
+    lines.append([("  ╰─", "codeborder")])
+    return lines + [[]]
 
 
 def render_block(b, w):
@@ -2752,13 +2763,15 @@ def render_block(b, w):
         flat = [x for grp in body for x in grp]
         out = []
         for i, ln in enumerate(flat):
-            out.append([("❯ " if k == "user" else "◆ ", "user_p" if k == "user" else "bot_p")] + ln if i == 0
-                       else [("  ", "text")] + ln)
+            if k == "user":
+                out.append([("▌ ", "user_p")] + ln)
+            else:
+                out.append([("◆ ", "bot_p")] + ln if i == 0 else [("  ", "text")] + ln)
         return out + [[]]
     if k == "tool":
         return render_tool(b, w)
     if k == "cmd":
-        return [[("› " + b["t"], "dim")]]
+        return [[("  ›  " + b["t"], "dim")]]
     key = "err" if k == "err" else "info"
     out = []
     for l in b["t"].split("\n"):
@@ -3390,7 +3403,7 @@ class TuiApp:
             return
         pw = 38 if (S.panel and W >= 110) else 0
         cw = W - pw - (1 if pw else 0)
-        tw = W - 4
+        tw = W - 6
         rows, crow, ccol = self.layout_input(tw)
         inp_h = min(6, len(rows))
         if crow < self.itop:
@@ -3398,7 +3411,7 @@ class TuiApp:
         if crow >= self.itop + inp_h:
             self.itop = crow - inp_h + 1
         self.itop = max(0, min(self.itop, len(rows) - inp_h))
-        sep_y = H - inp_h - 2
+        sep_y = H - inp_h - 3
         top, ch = 1, sep_y - 1
         self.chat_h = ch
 
@@ -3415,19 +3428,19 @@ class TuiApp:
             self.put_segs(top + i, 1, segs, cw - 2)
         if pw:
             self.draw_panel(cw + 1, top, ch, pw)
-        # separator / activity line
-        self.put(sep_y, 0, "─" * W, "sep")
+        # input box: status in the top border, cwd in the bottom border
+        bk = "warn" if self.busy else "accent"
+        by = sep_y + inp_h + 1
+        self.put(sep_y, 0, "╭" + "─" * (W - 2) + "╮", bk)
+        self.put(by, 0, "╰" + "─" * (W - 2) + "╯", bk)
         if self.busy:
             fr = self.SPIN[int(time.time() * 10) % len(self.SPIN)]
             txt = f" {fr} {self.label or 'working'}… {time.time() - self.t0:.0f}s"
             if self.stats_txt:
                 txt += f" · {self.stats_txt}"
-            self.put(sep_y, 2, txt + " ", "accent")
+            self.put(sep_y, 2, txt + " ", "warn", W - 4)
         else:
-            home = str(HOME_DIR)
-            cwd = str(S.cwd)
-            cwd = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + "/") else cwd
-            self.put(sep_y, 2, f" ready · {cwd}" + (f" · last: {self.stats_txt}" if self.stats_txt else "") + " ", "dim")
+            self.put(sep_y, 2, " ready ", "ok")
         right = []
         if self.pending:
             right.append(f" {len(self.pending)} queued ")
@@ -3436,19 +3449,22 @@ class TuiApp:
         rt = "".join(right)
         if rt:
             self.put(sep_y, W - len(rt) - 2, rt, "warn")
-        # input
+        home = str(HOME_DIR)
+        cwd = str(S.cwd)
+        cwd = "~" + cwd[len(home):] if cwd == home or cwd.startswith(home + "/") else cwd
+        tail = f" {cwd}" + (f" · last {self.stats_txt}" if self.stats_txt and not self.busy else "") + " "
+        self.put(by, 2, tail, "dim", W - 4)
         for r in range(inp_h):
             y = sep_y + 1 + r
             idx = self.itop + r
-            if idx == 0:
-                self.put(y, 0, "❯ ", "user_p")
-            else:
-                self.put(y, 0, "· ", "dim")
+            self.put(y, 0, "│", bk)
+            self.put(y, W - 1, "│", bk)
+            self.put(y, 2, "❯" if idx == 0 else "·", "user_p" if idx == 0 else "dim")
             a, b = rows[idx]
-            self.put(y, 2, self.buf[a:b], "text")
+            self.put(y, 4, self.buf[a:b], "text")
         if not self.buf:
-            self.put(sep_y + 1, 2, "working — type to queue a message" if self.busy
-                     else "ask anything · @file attaches · /help", "dim")
+            self.put(sep_y + 1, 4, "working — type to queue a message" if self.busy
+                     else "ask anything · @file attaches · /help", "dim", W - 6)
         # footer
         fy = H - 1
         if self.hint and time.time() < self.hint_until:
@@ -3458,12 +3474,14 @@ class TuiApp:
             keys = [("Enter", "send"), ("Ctrl-J", "newline"), ("Tab", "complete"), ("PgUp/Dn", "scroll"),
                     ("Ctrl-Y", "copy code"), ("Ctrl-O", "model"), ("F3", "wheel" if not S.mouse else "select"),
                     ("F1", "help"), ("Ctrl-C", "stop" if self.busy else "quit")]
-            for k, d in keys:
-                if x + len(k) + len(d) + 3 > W:
+            for n, (k, d) in enumerate(keys):
+                if x + len(k) + len(d) + 4 > W:
                     break
                 self.put(fy, x, k, "key")
                 self.put(fy, x + len(k) + 1, d, "dim")
-                x += len(k) + len(d) + 3
+                if n < len(keys) - 1 and x + len(k) + len(d) + 4 < W:
+                    self.put(fy, x + len(k) + len(d) + 2, "·", "sep")
+                x += len(k) + len(d) + 4
         if self.modal:
             self.draw_modal(H, W)
         try:
@@ -3472,7 +3490,7 @@ class TuiApp:
             pass
         if not self.modal:
             try:
-                scr.move(sep_y + 1 + crow - self.itop, min(2 + ccol, W - 1))
+                scr.move(sep_y + 1 + crow - self.itop, min(4 + ccol, W - 2))
             except curses.error:
                 pass
         scr.refresh()
@@ -3480,42 +3498,47 @@ class TuiApp:
     def draw_header(self, W):
         sb = sandbox_on()
         self.put(0, 0, " " * W, "hdr")
-        info = f" home:{S.home}  net:{'on' if S.net else 'off'}"
+        flags = [f"home {S.home}", f"net {'on' if S.net else 'off'}"]
         if W >= 100:
-            info += f"  auto:{'on' if S.auto else 'off'}{'  plan' if S.plan else ''}  act:{'text' if S.text else 'native'}"
+            flags.append(f"auto {'on' if S.auto else 'off'}")
+            if S.plan:
+                flags.append("plan")
+            flags.append(f"act {'text' if S.text else 'native'}")
         elif S.auto:
-            info += "  auto"
-        segs = [(" ◆ anine ", "hdr"), (f" {S.model} ", "hdr_dim"),
-                (" sandbox " if sb else " ⚠ NO SANDBOX ", "hdr" if sb else "hdr_warn"), (info + " ", "hdr_dim")]
+            flags.append("auto")
+        segs = [(" ◆ anine ", "hdr"), (" │ ", "hdr_dim"), (S.model, "hdr"),
+                (" │ ", "hdr_dim"), ("● sandbox" if sb else "⚠ NO SANDBOX", "hdr" if sb else "hdr_warn"),
+                (" │ " + " · ".join(flags), "hdr_dim")]
         used = self.ctx_used()
         pct = min(1.0, used / max(1, S.ctx))
         n = round(pct * 8)
-        right = f" ctx {used}/{S.ctx} {'▰' * n}{'▱' * (8 - n)} "
+        right = f" ctx {used}/{S.ctx} {'▰' * n}{'▱' * (8 - n)} {pct * 100:.0f}% "
         self.put_segs(0, 0, segs, W - len(right))
         self.put(0, W - len(right), right, "hdr_warn" if pct >= 0.85 else "hdr")
 
     def draw_panel(self, x0, top, h, w):
         for y in range(top, top + h):
             self.put(y, x0 - 1, "│", "sep")
-        rows = [("ACTIVITY", "title")]
+        rule = lambda t: (f"─ {t} " + "─" * max(0, w - len(t) - 6), "title")
+        rows = [rule("ACTIVITY")]
         recent = list(self.activity)[-max(3, h - 17):]
         if not recent:
             rows.append(("  nothing yet", "dim"))
         for ts, st, name, det in recent:
             icon = {"ok": "✔", "err": "✘", "warn": "⊘"}[st]
             rows.append((f" {ts} {icon} {name} {det}", st))
-        rows += [("", "text"), ("SESSION", "title"),
+        rows += [("", "text"), rule("SESSION"),
                  (f"  steps {S.steps}   tools {S.tool_calls}", "text"),
                  (f"  tokens out {S.out_tokens}", "text"),
-                 ("", "text"), ("GUARDS", "title"),
-                 (f"  sandbox  {'on' if sandbox_on() else 'OFF'}", "ok" if sandbox_on() else "err"),
+                 ("", "text"), rule("GUARDS"),
+                 (f"  ● sandbox  {'on' if sandbox_on() else 'OFF'}", "ok" if sandbox_on() else "err"),
                  (f"  home     {S.home}", "warn" if S.home == "rw" else "text"),
                  (f"  network  {'on' if S.net else 'off'}", "warn" if S.net else "text"),
                  (f"  auto-run {'ON' if S.auto else 'off'}", "err" if S.auto else "text"),
                  (f"  actions  {'text' if S.text else 'native'}", "text"),
                  (f"  verify   {'on' if S.verify else 'off'}", "text")]
         if self.files:
-            rows += [("", "text"), ("TOUCHED", "title")] + [(f"  {f}", "text") for f in self.files]
+            rows += [("", "text"), rule("TOUCHED")] + [(f"  {f}", "text") for f in self.files]
         for i, (t, k) in enumerate(rows[:h]):
             self.put(top + i, x0 + 1, t[:w - 2], k)
 
