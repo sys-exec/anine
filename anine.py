@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""anine - a local AI assistant for your terminal (works with any model served by Ollama).
+"""anine - a local AI assistant for your terminal (Ollama only, nothing leaves your machine).
 
-A local LLM does the thinking; anine lets it read files, write and run code, and work on your
-machine, inside a bubblewrap sandbox by default, asking before it runs or changes anything.
+One standard-library Python file, no dependencies. A local LLM does the thinking; anine lets it
+read files, write and run code, and work on your machine, inside a bubblewrap sandbox by default,
+asking before it runs or changes anything. Sessions and logs stay private in ~/.anine (0700/0600).
 
 Usage:
   anine                          full-screen TUI session
@@ -13,7 +14,6 @@ Usage:
   anine --home rw "refactor ~/proj/utils.py"
   anine -c                       continue the last session
   anine --tools text             force text-action mode (auto is default: falls back by itself)
-  anine --debug                  log raw model output to ~/.anine/debug.jsonl (for diagnosing model problems)
   anine --doctor                 check your setup (Ollama, model, sandbox) and what the model supports
   anine --version
 
@@ -23,7 +23,6 @@ import argparse
 import collections
 import difflib
 import glob
-import hashlib
 import inspect
 import itertools
 import json
@@ -41,6 +40,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -59,7 +59,7 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = termios = None
 
-VERSION = "2.4"
+VERSION = "3.0"
 
 # ---------------------------------------------------------------- paths
 HOME_DIR = Path.home().resolve()
@@ -67,17 +67,33 @@ ROOT = HOME_DIR / ".anine"
 WORK = ROOT / "workspace"
 SESS = ROOT / "sessions"
 BAK = ROOT / "backups"
-EXPORTS = ROOT / "exports"
 AUDIT = ROOT / "audit.log"
 HIST = ROOT / "history"
 TUIHIST = ROOT / "tui_history"
 CONF = ROOT / "config.json"
-for _d in (WORK, SESS, BAK, EXPORTS):
+for _d in (ROOT, WORK, SESS, BAK):
     _d.mkdir(parents=True, exist_ok=True)
+    try:
+        _d.chmod(0o700)   # transcripts, audit log and backups are private by default
+    except OSError:
+        pass
+for _f in (CONF, AUDIT, HIST, TUIHIST):
+    try:
+        if _f.exists():
+            _f.chmod(0o600)
+    except OSError:
+        pass
 
 HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 if not HOST.startswith("http"):
     HOST = "http://" + HOST
+
+
+def ollama_is_local():
+    h = (urllib.parse.urlsplit(HOST).hostname or "").lower()
+    return h in ("localhost", "::1") or h.startswith("127.")
+
+
 DEFAULT_MODEL = "qwen2.5-coder:7b"
 MAX_OUT = 6000
 MAX_STEPS = 16
@@ -112,31 +128,23 @@ class State:
     ctx = 8192
     ctx_auto = True       # pick the context size from the model unless the user set one
     extra_deny = []
-    theme = "slate"
     plan = False
     rules = ""
-    panel = False        # side panel is off by default: it sits on the same rows as the chat and would be copied with it
-    mouse = False        # wheel capture; off so the terminal can select/copy text natively
     cancel = threading.Event()
     conn = None
-    steps = 0
-    tool_calls = 0
-    out_tokens = 0
     toolmode = "auto"    # auto | native | text  (how the model acts)
     text = False         # runtime: currently using text action blocks
     text_for = None      # model the mode was decided for
     text_models = []     # models that proved unreliable at native tool calls
     verify = True        # make the model test code it wrote
     think = None         # None = leave to the model/Ollama default; True/False = pass "think" to reasoning models
-    debug = False
-    interactive = True   # False while running evals: never stop to ask the user (e.g. to enable /home rw)
 
 
 S = State()
 SEEN = set()      # files the model has read (or wrote) this session
 WARNED = set()    # existing files the model tried to overwrite blind (it is allowed on the second try)
 UNDO = []   # (path, backup-or-None) for /undo
-TOOL_LOG = collections.deque(maxlen=50)   # (tool, args, full result) for /out and /copy out
+TOOL_LOG = collections.deque(maxlen=50)   # (tool, args, full result) for /out
 STARTUP_WARN = []
 
 
@@ -149,8 +157,20 @@ def load_conf():
         return {}
 
 
+def write_private(path, text):
+    """Write text atomically with mode 0600 (private even on a shared machine)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
 def save_conf(d):
-    CONF.write_text(json.dumps(d, indent=2, sort_keys=True) + "\n")
+    write_private(CONF, json.dumps(d, indent=2, sort_keys=True) + "\n")
 
 
 def persist_settings():
@@ -158,8 +178,7 @@ def persist_settings():
     if not S.ctx_auto:
         c["ctx"] = S.ctx
     c.update({"model": S.model, "home": S.home, "net": S.net, "timeout": S.timeout,
-              "theme": S.theme, "rules": S.rules, "toolmode": S.toolmode, "verify": S.verify,
-              "panel": S.panel, "mouse": S.mouse, "think": S.think})
+              "rules": S.rules, "toolmode": S.toolmode, "verify": S.verify, "think": S.think})
     save_conf(c)
     return c
 
@@ -247,15 +266,10 @@ def can_write(p):
     return True, ""
 
 
-def needs_rw(p):
-    """True when the only thing stopping a write is that home is read-only (so we can ask the user once)."""
-    return (S.home == "ro" and in_path(p, HOME_DIR) and not in_path(p, WORK) and not in_path(p, ROOT)
-            and not is_sensitive(p) and not any(in_path(p, HOME_DIR / r) for r in PROTECT_RO))
-
-
 def audit(kind, detail):
     try:
-        with open(AUDIT, "a") as f:
+        fd = os.open(AUDIT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
             f.write(json.dumps({"t": time.strftime("%F %T"), "kind": kind, "sandbox": sandbox_on(),
                                 "home": S.home, "net": S.net, "detail": str(detail)[:2000]}) + "\n")
     except OSError:
@@ -266,6 +280,10 @@ def backup(p):
     if p.exists() and p.is_file():
         dst = BAK / f"{time.strftime('%Y%m%d-%H%M%S')}_{p.name}"
         shutil.copy2(p, dst)
+        try:
+            dst.chmod(0o600)
+        except OSError:
+            pass
         return dst
     return None
 
@@ -571,71 +589,6 @@ def tool_find_in_files(pattern, path="."):
 
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox", ".mypy_cache"}
-SCAN_SUFFIX = {".py", ".sh", ".js", ".ts", ".yml", ".yaml", ".json", ".cfg", ".ini", ".toml",
-               ".conf", ".php", ".rb", ".go", ".java", ".env", ".txt", ".md", ""}
-RULES = [(n, re.compile(rx)) for n, rx in [
-    ("secret:aws-key", r"AKIA[0-9A-Z]{16}"),
-    ("secret:private-key", r"-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    ("secret:github-token", r"gh[pousr]_[A-Za-z0-9]{36,}"),
-    ("secret:slack-token", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
-    ("secret:hardcoded-credential",
-     r"""(?i)(password|passwd|secret|api_?key|token)\s*[=:]\s*['"][^'"\s]{6,}['"]"""),
-    ("py:eval-exec", r"\b(eval|exec)\s*\("),
-    ("py:os-system", r"\bos\.(system|popen)\s*\("),
-    ("py:shell-true", r"subprocess\.\w+\([^)]*shell\s*=\s*True"),
-    ("py:unsafe-deserialize", r"\b(pickle|cPickle|marshal|shelve)\.loads?\s*\("),
-    ("py:yaml-unsafe-load", r"yaml\.load\s*\((?![^)]*Loader)"),
-    ("py:weak-hash", r"hashlib\.(md5|sha1)\s*\("),
-    ("py:tls-verify-off", r"verify\s*=\s*False"),
-    ("py:insecure-tempfile", r"tempfile\.mktemp\s*\("),
-    ("py:sql-string-building", r"""(?i)\.execute\s*\(\s*f['"]|\.execute\s*\([^)]*['"]\s*%\s*|\.execute\s*\([^)]*['"]\s*\+"""),
-    ("py:flask-debug", r"\.run\s*\([^)]*debug\s*=\s*True"),
-    ("py:assert-for-security", r"^\s*assert\s+.*(auth|permission|admin|is_valid)"),
-]]
-
-
-def tool_security_scan(path="."):
-    p = resolve(path)
-    ok, why = can_read(p)
-    if not ok:
-        return why
-    findings, nfiles, py = [], 0, False
-    paths = [p] if p.is_file() else None
-    if paths is None:
-        paths = []
-        for root, dirs, fns in os.walk(p):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d.startswith(".") and d != ".github")
-                       and not is_sensitive(Path(root) / d, by_name=False)]
-            for fn in fns:
-                paths.append(Path(root) / fn)
-            if len(paths) > 3000:
-                break
-    for f in paths:
-        if f.suffix not in SCAN_SUFFIX or is_sensitive(f, by_name=False):
-            continue
-        try:
-            if f.stat().st_size > 1_000_000:
-                continue
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        nfiles += 1
-        py = py or f.suffix == ".py"
-        for i, line in enumerate(text.splitlines(), 1):
-            for name, rx in RULES:
-                m = rx.search(line)
-                if m:
-                    shown = (m.group(0)[:6] + "…[redacted]") if name.startswith("secret:") else line.strip()[:140]
-                    findings.append(f"{f}:{i} [{name}] {shown}")
-        if len(findings) >= 150:
-            break
-    rep = f"heuristic scan: {nfiles} files, {len(findings)} findings (regex-based; verify each)\n"
-    rep += "\n".join(findings[:150])
-    if len(findings) >= 150:
-        rep += "\n...truncated at 150 findings"
-    if py and shutil.which("bandit"):
-        rep += "\n\n== bandit ==\n" + run(["bandit", "-r", sbx_path(p), "-q", "-f", "txt"], timeout=120)
-    return clip(rep, 9000)
 
 
 def _resolve_w(path):
@@ -854,100 +807,6 @@ def tool_glob_files(pattern, path="."):
     return "\n".join(sorted(out)) or "no matches"
 
 
-def tool_hash_file(path):
-    p = resolve(path)
-    ok, why = can_read(p)
-    if not ok:
-        return why
-    if not p.is_file():
-        return f"error: not a file: {p}"
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return f"sha256 {h.hexdigest()}  {p}  ({p.stat().st_size} bytes)"
-
-
-def tool_diff_files(a, b):
-    pa, pb = resolve(a), resolve(b)
-    for p in (pa, pb):
-        ok, why = can_read(p)
-        if not ok:
-            return why
-        if not p.is_file():
-            return f"error: not a file: {p}"
-    d = "".join(difflib.unified_diff(pa.read_text(errors="replace").splitlines(True),
-                                     pb.read_text(errors="replace").splitlines(True), str(pa), str(pb)))
-    return clip(d) if d else "files are identical"
-
-
-def tool_listening_ports():
-    if not shutil.which("ss"):
-        return "error: `ss` is not installed (iproute2)"
-    audit("ss", "-tulnpH")
-    try:
-        r = subprocess.run(["ss", "-tulnpH"], capture_output=True, text=True, timeout=10)
-    except Exception as e:  # noqa: BLE001
-        return f"error: {e}"
-    rows = []
-    for line in r.stdout.splitlines():
-        f = line.split()
-        if len(f) < 5:
-            continue
-        proto, local = f[0], f[4]
-        proc = f[-1] if f[-1].startswith("users:") else ""
-        host = local.rsplit(":", 1)[0]
-        if host in ("0.0.0.0", "*", "[::]", "::"):
-            scope = "EXPOSED (all interfaces)"
-        elif host.startswith("127.") or host in ("[::1]", "::1"):
-            scope = "loopback only"
-        else:
-            scope = "specific interface"
-        rows.append(f"{proto:5} {local:28} {scope:26} {proc}")
-    return clip("listening sockets (note: ss only shows process names for your own processes)\n"
-                + ("\n".join(rows) or "(none)"))
-
-
-_FAIL = re.compile(r"Failed (?:password|publickey) for (?:invalid user )?(\S+) from (\S+)")
-_INVALID = re.compile(r"Invalid user (\S+) from (\S+)")
-_OK = re.compile(r"Accepted (\S+) for (\S+) from (\S+)")
-
-
-def tool_analyze_auth_log(path):
-    p = resolve(path)
-    ok, why = can_read(p)
-    if not ok:
-        return why
-    try:
-        if p.stat().st_size > 50_000_000:
-            return "error: log larger than 50MB"
-        text = p.read_text(errors="replace")
-    except Exception as e:  # noqa: BLE001
-        return f"error: {e}"
-    ips, users, accepted = collections.Counter(), collections.Counter(), []
-    for line in text.splitlines():
-        m = _FAIL.search(line) or _INVALID.search(line)
-        if m:
-            users[m.group(1)] += 1
-            ips[m.group(2)] += 1
-            continue
-        m = _OK.search(line)
-        if m:
-            accepted.append((m.group(3), m.group(2), m.group(1)))
-    if not (ips or accepted):
-        return "no OpenSSH-style auth events found (expected 'Failed password for ... from IP' lines)"
-    rep = [f"failed/invalid attempts: {sum(ips.values())} from {len(ips)} IPs",
-           "top source IPs:"] + [f"  {c:5}  {ip}" for ip, c in ips.most_common(8)]
-    rep += ["top targeted users:"] + [f"  {c:5}  {u}" for u, c in users.most_common(8)]
-    brute = [ip for ip, c in ips.items() if c >= 5]
-    rep.append(f"possible brute force (>=5 failures): {', '.join(brute[:10]) or 'none'}")
-    rep.append(f"successful logins: {len(accepted)}")
-    hot = [(ip, u, meth) for ip, u, meth in accepted if ips.get(ip, 0) >= 3]
-    for ip, u, meth in hot[:10]:
-        rep.append(f"  !! login '{u}' via {meth} from {ip} which also had {ips[ip]} failures - verify it was you")
-    return clip("\n".join(rep))
-
-
 _PROBE_CLIENT = r'''
 import socket, struct, sys, time, codecs
 port = int(sys.argv[1])
@@ -1080,13 +939,6 @@ TOOLS = [
     _tool("run_tests", "Run the project's test suite (auto-detects pytest/unittest, npm, go, cargo) and return the results. "
           "Use after every code change in a project that has tests.",
           {"path": ("string", "project directory or a file in it"), "command": ("string", "optional exact test command")}),
-    _tool("security_scan", "Scan a file or project for hardcoded secrets and risky code patterns (plus bandit for Python).",
-          {"path": ("string", "")}),
-    _tool("analyze_auth_log", "Summarize an sshd/auth log: failed logins by IP/user, brute-force candidates, suspicious successes.",
-          {"path": ("string", "")}, ["path"]),
-    _tool("listening_ports", "List listening TCP/UDP sockets on this machine and flag ones exposed on all interfaces.", {}),
-    _tool("hash_file", "SHA-256 of a file (integrity checks, IOC matching).", {"path": ("string", "")}, ["path"]),
-    _tool("diff_files", "Unified diff of two text files.", {"a": ("string", ""), "b": ("string", "")}, ["a", "b"]),
     _tool("probe_server", "Test a network server/honeypot script: starts it, connects on 127.0.0.1:<port>, sends an optional payload, "
           "checks it survives abrupt connection resets, then stops it. Use this instead of run_python for anything that never exits.",
           {"path": ("string", "server script"), "port": ("integer", "port the script listens on"),
@@ -1099,9 +951,8 @@ TOOLS = [
 
 DISPATCH = {"run_python": tool_run_python, "run_shell": tool_run_shell, "list_dir": tool_list_dir,
             "read_file": tool_read_file, "find_in_files": tool_find_in_files, "glob_files": tool_glob_files,
-            "run_tests": tool_run_tests, "security_scan": tool_security_scan, "analyze_auth_log": tool_analyze_auth_log,
-            "listening_ports": tool_listening_ports, "hash_file": tool_hash_file,
-            "diff_files": tool_diff_files, "probe_server": tool_probe_server, "write_file": tool_write_file, "edit_file": tool_edit_file}
+            "run_tests": tool_run_tests, "probe_server": tool_probe_server,
+            "write_file": tool_write_file, "edit_file": tool_edit_file}
 
 
 # ---------------------------------------------------------------- prompt
@@ -1114,7 +965,6 @@ Rules:
 - To run an existing script use run_python with `path`. In Python, prefer the standard library unless the user asks otherwise (third-party modules may not be installed); if an import fails, rewrite the code with the standard library instead of giving up.
 - Verify claims by running code. After writing any code, run it (or test it) and report the REAL output. Never claim something works unless you saw it work. If you don't know something, say so.
 - Servers and other programs that never exit are tested with probe_server instead of run_python.
-- security_scan, analyze_auth_log, listening_ports and hash_file are available for security work such as code review, log analysis and hardening; scan results are heuristic, so confirm each finding before reporting it.
 - Answer questions that need no machine access (explanations, advice, general knowledge) directly, without tools.
 - Be concise. Your replies render as markdown in a terminal (code fences, **bold**, `code`, bullet lists all work).
 
@@ -1403,9 +1253,8 @@ def api(path, payload=None, timeout=900):
 TEXT_TAGS = {
     "write": ("write_file", "content"), "python": ("run_python", "code"), "shell": ("run_shell", "command"),
     "edit": ("edit_file", None), "read": ("read_file", None), "ls": ("list_dir", None),
-    "grep": ("find_in_files", None), "glob": ("glob_files", None), "scan": ("security_scan", None), "test": ("run_tests", None),
-    "authlog": ("analyze_auth_log", None), "ports": ("listening_ports", None), "hash": ("hash_file", None),
-    "diff": ("diff_files", None), "probe": ("probe_server", None),
+    "grep": ("find_in_files", None), "glob": ("glob_files", None), "test": ("run_tests", None),
+    "probe": ("probe_server", None),
 }
 TAG_OF = {v[0]: k for k, v in TEXT_TAGS.items()}
 _TAG_RX = re.compile(r"<(" + "|".join(TEXT_TAGS) + r")\b([^<>]*?)(?:/>|>(.*?)</\1\s*>)", re.S)
@@ -1433,7 +1282,7 @@ bash command
 <edit path="PATH"><old>exact existing text</old><new>replacement text</new></edit>
 <read path="PATH" start="1" end="80"/>
 <ls path="."/>   <grep pattern="REGEX" path="."/>   <glob pattern="**/*.py" path="."/>
-<test path="."/>   (runs the project's tests)   <scan path="."/>   <authlog path="/var/log/auth.log"/>   <ports/>   <hash path="FILE"/>   <diff a="F1" b="F2"/>
+<test path="."/>   (runs the project's tests)
 <probe path="server.py" port="12345" send="hello\\r\\n"/>   (starts a server script, connects, checks it survives, stops it)
 Rules: you may put several blocks in one reply; they run in order, and the rest are skipped if a <write> fails. After the block(s) write nothing else. Never write <result> yourself. When the task is finished, reply with a short normal answer and no block.
 Example reply:
@@ -1611,17 +1460,7 @@ def chat(msgs):
     if stats.get("done_reason") == "length":
         UI.warn("the model's output was cut off (length/context limit). Try /ctx 16384 or ask for smaller pieces.")
     if stats.get("eval_count") and stats.get("eval_duration"):
-        S.out_tokens += stats["eval_count"]
         UI.stats(stats["eval_count"], stats["eval_count"] / (stats["eval_duration"] / 1e9))
-    if S.debug:
-        try:
-            with open(ROOT / "debug.jsonl", "a") as f:
-                f.write(json.dumps({"t": time.strftime("%F %T"), "model": S.model, "mode": "text" if S.text else "native",
-                                    "text": raw_text, "native_calls": native_calls, "parsed_calls": calls,
-                                    "salvaged": salvaged, "done_reason": stats.get("done_reason"),
-                                    "eval_count": stats.get("eval_count")}, default=str) + "\n")
-        except OSError:
-            pass
     msg = {"role": "assistant", "content": text, "_salvaged": salvaged}
     if calls:
         # text mode: keep the history in the text format the model is using (no tool_calls field)
@@ -1870,7 +1709,6 @@ def agent(msgs):
             # the model prints tool calls as text instead of using the tool API: text actions suit it much better
             set_text_mode(True, "the model writes tool calls as text")
             msgs[0]["content"] = system_prompt()
-        S.steps += 1
         if S.cancel.is_set():
             UI.info("stopped.")
             return
@@ -1926,7 +1764,6 @@ def agent(msgs):
                 result = "skipped: an earlier write/edit in this batch failed; fix that first"
             else:
                 result = call_tool(fn, args)
-            S.tool_calls += 1
             ran_tests = ran_tests or (fn == "run_tests" and tool_status(result) != "warn")
             UI.tool(fn, args, result)
             if fn in ("write_file", "edit_file"):
@@ -2028,32 +1865,6 @@ def placement(name, size, vram):
     return "100% GPU" if pct >= 100 else ("100% CPU" if pct <= 0 else f"{pct}% GPU / {100 - pct}% CPU")
 
 
-def bench():
-    """Time a short generation: shows load time, prompt speed and generation speed for the current model."""
-    UI.status("benchmarking")
-    try:
-        r = api("/api/chat", {"model": S.model, "stream": False, "keep_alive": "30m",
-                              "messages": [{"role": "user", "content": "Write a Python function that reverses a string, "
-                                                                       "with a one-line docstring."}],
-                              "options": {"num_ctx": S.ctx, "temperature": 0.1, "num_predict": 128}}, timeout=600)
-    except Exception as e:  # noqa: BLE001
-        UI.warn(f"benchmark failed: {e}")
-        return
-    finally:
-        UI.status(None)
-    ns = lambda k: (r.get(k) or 0) / 1e9  # noqa: E731
-    gen, pre = r.get("eval_count") or 0, r.get("prompt_eval_count") or 0
-    lines = [f"{S.model} @ ctx {S.ctx}", f"  model load:  {ns('load_duration'):.2f}s"]
-    if pre and ns("prompt_eval_duration"):
-        lines.append(f"  prompt:      {pre} tokens, {pre / ns('prompt_eval_duration'):.0f} tok/s")
-    if gen and ns("eval_duration"):
-        lines.append(f"  generation:  {gen} tokens, {gen / ns('eval_duration'):.1f} tok/s")
-    for n, size, vram in loaded_models():
-        if n == S.model or n.split(":")[0] == S.model.split(":")[0]:
-            lines.append(f"  placement:   {placement(n, size, vram)} ({size / 2**30:.1f} GB)")
-    UI.info("\n".join(lines))
-
-
 # ---------------------------------------------------------------- backend checks
 def installed_models():
     return [m["name"] for m in api("/api/tags", timeout=5).get("models", [])]
@@ -2142,50 +1953,25 @@ def doctor():
 
 
 # ---------------------------------------------------------------- commands
-THEMES = {
-    "slate":  dict(pri=(110, 4), sec=(144, 3), ok=(108, 2), warn=(179, 3), err=(167, 1), dim=(243, 7),
-                   g=[(110, 4), (103, 4), (139, 5)]),
-    "nord":   dict(pri=(109, 6), sec=(110, 4), ok=(108, 2), warn=(180, 3), err=(174, 1), dim=(244, 7),
-                   g=[(110, 4), (109, 6), (152, 6)]),
-    "gruvbox": dict(pri=(214, 3), sec=(108, 2), ok=(142, 2), warn=(208, 3), err=(167, 1), dim=(245, 7),
-                    g=[(214, 3), (208, 3), (172, 3)]),
-    "neon":   dict(pri=(51, 6), sec=(213, 5), ok=(114, 2), warn=(221, 3), err=(203, 1), dim=(244, 7),
-                   g=[(51, 6), (45, 4), (213, 5)]),
-    "amber":  dict(pri=(214, 3), sec=(180, 3), ok=(150, 2), warn=(208, 3), err=(167, 1), dim=(243, 7),
-                   g=[(220, 3), (214, 3), (208, 3)]),
-    "matrix": dict(pri=(46, 2), sec=(118, 2), ok=(82, 2), warn=(190, 3), err=(196, 1), dim=(28, 2),
-                   g=[(46, 2), (40, 2), (34, 2)]),
-    "ice":    dict(pri=(117, 6), sec=(147, 4), ok=(121, 2), warn=(222, 3), err=(210, 1), dim=(245, 7),
-                   g=[(159, 6), (117, 6), (75, 4)]),
-    "mono":   dict(pri=(255, 7), sec=(250, 7), ok=(250, 7), warn=(255, 7), err=(255, 7), dim=(244, 7),
-                   g=[(255, 7), (250, 7), (245, 7)]),
-}
-CMDS = ["/help", "/reset", "/clear", "/status", "/model", "/models", "/default", "/config", "/theme",
-        "/panel", "/plan", "/rules", "/home", "/sandbox", "/net", "/auto", "/timeout", "/ctx", "/think", "/unload", "/bench",
-        "/save", "/load", "/sessions", "/audit", "/undo", "/apply", "/run", "/toolmode", "/verify", "/debug", "/export", "/copy", "/compact", "/tools",
-        "/review", "/explain", "/tests", "/harden", "/logs", "/mouse", "/out", "/cd", "/retry", "/exit"]
+PALETTE = dict(pri=(110, 4), sec=(144, 3), ok=(108, 2), warn=(179, 3), err=(167, 1), dim=(243, 7),
+               g=[(110, 4), (103, 4), (139, 5)])
+CMDS = ["/help", "/reset", "/clear", "/status", "/model", "/models", "/default", "/config", "/plan", "/rules",
+        "/home", "/sandbox", "/net", "/auto", "/timeout", "/ctx", "/think", "/unload", "/audit", "/undo",
+        "/toolmode", "/verify", "/compact", "/tools", "/review", "/explain", "/tests", "/out", "/cd", "/retry", "/exit"]
 CMD_ARGS = {"/home": ["off", "ro", "rw"], "/sandbox": ["on", "off"], "/net": ["on", "off"],
-            "/auto": ["on", "off"], "/plan": ["on", "off"], "/theme": list(THEMES),
+            "/auto": ["on", "off"], "/plan": ["on", "off"],
             "/config": ["show", "save"], "/toolmode": ["auto", "native", "text"], "/think": ["auto", "on", "off"],
-            "/verify": ["on", "off"], "/debug": ["on", "off"], "/mouse": ["on", "off"], "/copy": ["code", "out", "all"]}
+            "/verify": ["on", "off"]}
 PROMPTS = {
-    "/review": "Do a security review of {t}. Run security_scan, read the flagged code, confirm each finding "
-               "by reasoning or running code, then report each as: location, impact, concrete fix. "
-               "Offer patches with edit_file only if I ask.",
+    "/review": "Do a security review of {t}. Read the code, confirm each finding by reasoning or by running "
+               "code, then report each as: location, impact, concrete fix. Offer patches with edit_file only if I ask.",
     "/explain": "Explain what {t} does step by step, and call out any risky behavior.",
     "/tests": "Write unit tests (unittest or pytest if available) for {t}, run them, and fix failures.",
-    "/logs": "Analyze {t} with analyze_auth_log. Summarize suspicious activity and recommend concrete defensive actions.",
-    "/harden": "Check this machine's local network exposure with listening_ports. Report anything unexpected "
-               "with hardening advice. Do not change anything.",
 }
 HELP = """SESSION
   /reset            clear conversation        /clear     clear the screen only
-  /save [n] /load n /sessions                 /export    transcript -> markdown
   /compact          summarize old turns to free context
   /undo             revert the last file anine wrote/edited
-  /apply <path>     save the last code block from the answer to a file (you approve it)
-  /run              run the last code block (you approve it)   <- for models that only print code
-  /copy [code [n]|out|all]  copy last answer / n-th code block from the end / last tool output / transcript
   /out [n]          show the full output of the last (n-th last) tool run
   /retry            discard the last answer and ask again
   /cd <dir>         change the working directory
@@ -2193,92 +1979,33 @@ HELP = """SESSION
 MODEL & CONFIG
   /model [name] [--save]   show/switch model     /models  picker (Tab = also save as default)
   /default [name]          save default model    /config [save]  show / persist settings
-  /theme name              slate nord gruvbox amber ice matrix neon mono
-  /mouse on|off            wheel scrolling (off = your terminal selects/copies text natively)
   /plan on|off             make the model outline a plan first
   /rules <text>            standing instructions (persist with /config save)
   /timeout N  /ctx N
   /think auto|on|off       reasoning models: off = no hidden thinking tokens (faster); auto = model default
-  /bench                   time load / prompt / generation speed of the current model
   /unload                  free the model's memory now
   /toolmode auto|native|text   how the model acts: JSON tool calls, text action blocks, or pick automatically
   /verify on|off           make the model run/test code it wrote (default on)
-  /debug on|off            log raw model output to ~/.anine/debug.jsonl
 
 SAFETY
   /home off|ro|rw   /sandbox on|off   /net on|off   /auto on|off
   /audit            last executed actions        /tools   what the model can call
 
 SHORTCUTS  (each takes an @path or a plain description)
-  /review @dir   /explain @file   /tests @file   /logs @auth.log   /harden
+  /review @dir   /explain @file   /tests @file
 
 INPUT
   @path  attach file/dir (Tab completes)    !cmd  run a sandboxed command and share output
-  Enter send · Ctrl-J newline · Ctrl-C stop/quit · Ctrl-O models · F2 side panel · PgUp/PgDn scroll
-  Ctrl-Y copy last code block · F3 toggle wheel capture (select text with the mouse when it is off)"""
+  Enter send · Ctrl-J newline · Ctrl-C stop/quit · Ctrl-O models · PgUp/PgDn scroll"""
 
 
 def status_text():
     return (f"model: {S.model} | ctx: {S.ctx} | timeout: {S.timeout}s | auto-run: {S.auto} | plan: {S.plan}\n"
-            f"sandbox: {sandbox_on()} | home: {S.home} | net: {S.net} | theme: {S.theme}\n"
-            f"actions: {'text' if S.text else 'native'} (mode {S.toolmode}) | verify: {S.verify} | debug: {S.debug} | "
+            f"sandbox: {sandbox_on()} | home: {S.home} | net: {S.net}\n"
+            f"actions: {'text' if S.text else 'native'} (mode {S.toolmode}) | verify: {S.verify} | "
             f"think: {'auto' if S.think is None else S.think}\n"
             f"cwd: {S.cwd} | workspace: {WORK}\n"
             f"config: {CONF}")
-
-
-def clipboard(text):
-    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
-        if shutil.which(cmd[0]):
-            try:
-                subprocess.run(cmd, input=text, text=True, timeout=5)
-                return True
-            except Exception:  # noqa: BLE001
-                continue
-    return False
-
-
-def describe_args(a):
-    if isinstance(a, str):
-        try:
-            a = json.loads(a)
-        except ValueError:
-            return a
-    parts = []
-    for k, v in (a or {}).items():
-        v = v if isinstance(v, str) else json.dumps(v)
-        if "\n" in v or len(v) > 100:
-            parts.append(f"{k}:\n```\n{clip(v, 2500)}\n```")
-        else:
-            parts.append(f"{k}: `{v}`")
-    return "\n\n".join(parts)
-
-
-def transcript_md(msgs):
-    """Full transcript incl. what the model actually sent (tool arguments) and anine's own notes."""
-    parts = [f"# anine session ({time.strftime('%F %T')}, model {S.model}, actions: {'text' if S.text else 'native'})\n"]
-    for m in msgs[1:]:
-        c = str(m.get("content", ""))
-        role = m["role"]
-        if role == "user":
-            if c.startswith("[anine"):
-                parts.append(f"**⚙ anine (internal message)**\n\n```\n{clip(c, 3000)}\n```\n")
-            else:
-                parts.append(f"## ❯ you\n\n{c}\n")
-        elif role == "assistant":
-            if c.strip():
-                parts.append(f"## ◆ anine\n\n{c}\n")
-            for tc in m.get("tool_calls") or []:
-                parts.append(f"**⚙ call: {tc['function']['name']}**\n\n{describe_args(tc['function'].get('arguments'))}\n")
-        elif role == "tool":
-            parts.append(f"**→ result ({m.get('tool_name', 'tool')})**\n\n```\n{clip(c, 3000)}\n```\n")
-    return "\n".join(parts)
-
-
-def export_md(msgs):
-    f = EXPORTS / f"{time.strftime('%Y%m%d-%H%M%S')}.md"
-    f.write_text(transcript_md(msgs))
-    return f
 
 
 def compact(msgs):
@@ -2308,22 +2035,13 @@ def compact(msgs):
 def autosave(msgs):
     try:
         if len(msgs) > 1:
-            (SESS / "last.json").write_text(json.dumps(msgs))
+            write_private(SESS / "last.json", json.dumps(msgs))
     except OSError:
         pass
 
 
-def last_answer(msgs):
-    return next((m["content"] for m in reversed(msgs) if m["role"] == "assistant" and m.get("content")), "")
-
-
-def code_blocks(text):
-    """Fenced code blocks of a markdown answer (also those with an info string like ```python → run)."""
-    return [b for b in re.findall(r"```[^\n]*\n(.*?)```", text, re.S)]
-
-
 def handle_command(line, msgs):
-    """Returns None | 'exit' | ('prompt', text) | ('compact',) | ('reload',) | ('theme',)."""
+    """Returns None | 'exit' | ('prompt', text) | ('compact',) | ('reload',) | ('retry', text) | ('bg', fn)."""
     cmd, _, arg = line.partition(" ")
     arg = arg.strip()
     onoff = arg == "on"
@@ -2370,18 +2088,6 @@ def handle_command(line, msgs):
             UI.info(f"settings saved to {CONF}")
         else:
             UI.info(f"{CONF}\n" + json.dumps(load_conf(), indent=2, sort_keys=True))
-    elif cmd == "/theme":
-        if arg in THEMES:
-            S.theme = arg
-            UI.info(f"theme: {arg}")
-            return ("theme",)
-        UI.info("themes: " + ", ".join(THEMES))
-    elif cmd == "/panel":
-        S.panel = not S.panel
-    elif cmd == "/mouse" and arg in ("on", "off"):
-        S.mouse = onoff
-        UI.info("wheel scrolling on (hold Shift to select text)" if S.mouse else "wheel scrolling off: select and copy with the mouse as usual; PgUp/PgDn scroll")
-        return ("mouse",)
     elif cmd == "/plan" and arg in ("on", "off"):
         S.plan = onoff
         UI.info(f"plan mode: {S.plan}")
@@ -2417,22 +2123,6 @@ def handle_command(line, msgs):
         UI.info(f"think: {arg}" + ("" if arg == "auto" else " (only sent to models that support thinking)"))
     elif cmd == "/unload":
         return ("bg", unload_model)
-    elif cmd == "/bench":
-        return ("bg", bench)
-    elif cmd == "/save":
-        name = re.sub(r"[^\w.-]", "_", arg or time.strftime("%Y%m%d-%H%M%S"))
-        (SESS / f"{name}.json").write_text(json.dumps(msgs))
-        UI.info(f"saved session '{name}'")
-    elif cmd == "/load" and arg:
-        f = SESS / f"{re.sub(r'[^\w.-]', '_', arg)}.json"
-        if f.exists():
-            msgs[:] = json.loads(f.read_text())
-            msgs[0] = {"role": "system", "content": system_prompt()}
-            UI.info(f"loaded '{arg}' ({len(msgs)} messages)")
-            return ("reload",)
-        UI.warn("no such session")
-    elif cmd == "/sessions":
-        UI.info("\n".join(sorted(p.stem for p in SESS.glob("*.json"))) or "(none)")
     elif cmd == "/audit":
         try:
             rows = []
@@ -2459,23 +2149,6 @@ def handle_command(line, msgs):
                     UI.info(f"removed newly created {p}")
             except OSError as e:
                 UI.warn(f"undo failed: {e}")
-    elif cmd == "/export":
-        UI.info(f"exported to {export_md(msgs)}")
-    elif cmd == "/copy":
-        text = last_answer(msgs)
-        what, _, n = arg.partition(" ")
-        if what == "all":
-            text = transcript_md(msgs) if len(msgs) > 1 else ""
-        elif what == "code":
-            blocks = code_blocks(text)
-            k = int(n) if n.strip().isdigit() and int(n) > 0 else 1
-            text = blocks[-k] if len(blocks) >= k else (text if not blocks else "")
-        elif what == "out":
-            text = TOOL_LOG[-1][2] if TOOL_LOG else ""
-        if not text:
-            UI.info("nothing to copy yet")
-        else:
-            UI.info("copied to clipboard" if clipboard(text) else "no clipboard tool found (install wl-clipboard or xclip)")
     elif cmd == "/out":
         k = int(arg) if arg.isdigit() and int(arg) > 0 else 1
         if len(TOOL_LOG) < k:
@@ -2521,39 +2194,16 @@ def handle_command(line, msgs):
     elif cmd == "/verify" and arg in ("on", "off"):
         S.verify = arg == "on"
         UI.info(f"verify: {S.verify}")
-    elif cmd == "/debug" and arg in ("on", "off"):
-        S.debug = arg == "on"
-        UI.info(f"debug log {'on: ' + str(ROOT / 'debug.jsonl') if S.debug else 'off'}")
-    elif cmd in ("/apply", "/run"):
-        blocks = code_blocks(last_answer(msgs))
-        if not blocks:
-            UI.warn("no code block in the last answer")
-        elif cmd == "/apply" and not arg:
-            UI.info("usage: /apply <path>   saves the last code block there (outside scratch needs /home rw; you approve the write)")
-        else:
-            code = blocks[-1]
-
-            def go():
-                if cmd == "/apply":
-                    res = tool_write_file(arg, code)
-                    UI.tool("write_file", {"path": arg}, res)
-                    note = f"I saved your last code block to {arg}: {res}"
-                else:
-                    res = tool_run_python(code=code)
-                    UI.tool("run_python", {"code": code}, res)
-                    note = f"I ran your last code block and got:\n{res}"
-                msgs.append({"role": "user", "content": note})
-            return ("bg", go)
     elif cmd == "/compact":
         return ("compact",)
     elif cmd == "/tools":
         UI.info("\n".join(f"{t['function']['name']:17} {t['function']['description'][:80]}" for t in TOOLS))
     elif cmd in PROMPTS:
-        if cmd != "/harden" and not arg:
+        if not arg:
             UI.info(f"usage: {cmd} @path   (or describe what to look at)")
         else:
-            target = arg if (not arg or arg.startswith("@") or " " in arg) else "@" + arg
-            return ("prompt", PROMPTS[cmd].format(t=target or "this machine"))
+            target = arg if (arg.startswith("@") or " " in arg) else "@" + arg
+            return ("prompt", PROMPTS[cmd].format(t=target))
     elif cmd in CMDS:
         UI.info(f"{cmd}: missing or invalid argument. See /help.")
     else:
@@ -2748,7 +2398,7 @@ def render_tool(b, w):
             key = "del"
         lines.append([("  │ ", "codeborder"), (l, key)])
     if len(body) > 10:
-        lines.append([("  │ ", "codeborder"), (f"… {len(body) - 10} more lines  (/out shows all, /copy out copies it)", "dim")])
+        lines.append([("  │ ", "codeborder"), (f"… {len(body) - 10} more lines  (/out shows all)", "dim")])
     lines.append([("  ╰─", "codeborder")])
     return lines + [[]]
 
@@ -2779,8 +2429,8 @@ def render_block(b, w):
     return [[("· " if i == 0 else "  ", key)] + ln for i, ln in enumerate(out)]
 
 
-def make_styles(name):
-    p = THEMES.get(name, THEMES["slate"])
+def make_styles():
+    p = PALETTE
     use256 = curses.COLORS >= 256
     col = (lambda v: v[0] if use256 else v[1])
     B, U, R = curses.A_BOLD, curses.A_UNDERLINE, curses.A_REVERSE
@@ -2856,8 +2506,6 @@ class TuiApp:
         self.busy, self.label, self.t0 = False, None, 0.0
         self.modal, self.modal_stack = None, []
         self.pending = []
-        self.activity = collections.deque(maxlen=200)
-        self.files = collections.deque(maxlen=5)
         self.hint, self.hint_until = "", 0.0
         self.quit, self.last_c = False, 0.0
         self.models = []
@@ -2877,7 +2525,7 @@ class TuiApp:
 
     def _save_hist(self):
         try:
-            TUIHIST.write_text("\n".join(json.dumps(h) for h in self.hist[-500:]) + "\n")
+            write_private(TUIHIST, "\n".join(json.dumps(h) for h in self.hist[-500:]) + "\n")
         except OSError:
             pass
 
@@ -2932,8 +2580,8 @@ class TuiApp:
             return self.shell(line[1:].strip())
         self.send(line)
 
-    BUSY_OK = ("/status", "/help", "/audit", "/tools", "/theme", "/panel", "/config", "/models", "/clear",
-               "/exit", "/quit", "/undo", "/mouse", "/out", "/copy")
+    BUSY_OK = ("/status", "/help", "/audit", "/tools", "/config", "/models", "/clear",
+               "/exit", "/quit", "/undo", "/out")
 
     def command(self, line):
         cmd, _, arg = line.partition(" ")
@@ -2952,10 +2600,6 @@ class TuiApp:
         res = handle_command(line, self.msgs)
         if res == "exit":
             self.quit = True
-        elif res == ("theme",):
-            self.st = make_styles(S.theme)
-        elif res == ("mouse",):
-            self.apply_mouse()
         elif isinstance(res, tuple) and res[0] == "out":
             self.open_modal({"type": "text", "title": " tool output ", "lines": res[1].split("\n"), "scroll": 0})
         elif isinstance(res, tuple) and res[0] == "retry":
@@ -2970,12 +2614,6 @@ class TuiApp:
         elif isinstance(res, tuple) and res[0] == "prompt":
             self.dispatch(res[1])
 
-    def apply_mouse(self):
-        mask = getattr(curses, "BUTTON4_PRESSED", 0) | getattr(curses, "BUTTON5_PRESSED", 0)
-        try:
-            curses.mousemask(mask if S.mouse else 0)
-        except curses.error:
-            pass
 
     def sync_size(self):
         """Follow terminal resizes: ask the tty for its real size instead of trusting curses' cached one."""
@@ -2995,12 +2633,6 @@ class TuiApp:
             for b in self.blocks:
                 b.pop("_c", None)
 
-    def copy_code(self):
-        blocks = code_blocks(last_answer(self.msgs))
-        if not blocks:
-            self.set_hint("no code block in the last answer")
-        else:
-            self.set_hint("copied last code block" if clipboard(blocks[-1]) else "no clipboard tool (install wl-clipboard)")
 
     def set_model(self, name, save):
         switch_model(name, save)
@@ -3042,10 +2674,6 @@ class TuiApp:
                 _, fn, args, res = ev
                 self.cur_bot = None
                 self.blocks.append({"k": "tool", "name": fn, "args": args_summary(fn, args), "res": res})
-                st = tool_status(res)
-                self.activity.append((time.strftime("%H:%M"), st, fn, args_summary(fn, args)))
-                if fn in ("write_file", "edit_file") and args.get("path") and st == "ok":
-                    self.files.append(Path(str(args["path"])).name)
             elif k in ("info", "err"):
                 self.add(k, ev[1])
             elif k == "replace":
@@ -3175,18 +2803,6 @@ class TuiApp:
         if ch == curses.KEY_RESIZE:
             self.sync_size()
             return
-        if ch == curses.KEY_MOUSE:
-            try:
-                _, _, _, _, bs = curses.getmouse()
-            except curses.error:
-                return
-            up, dn = getattr(curses, "BUTTON4_PRESSED", 0), getattr(curses, "BUTTON5_PRESSED", 0)
-            d = 3 if bs & up else -3 if bs & dn else 0
-            if self.modal:
-                self.modal_scroll(-d)
-            else:
-                self.scroll = max(0, self.scroll + d)
-            return
         if self.modal:
             return self.modal_key(ch)
         if ch == "\x03":
@@ -3202,17 +2818,6 @@ class TuiApp:
             return
         if ch == "\x0f":
             return self.open_picker()
-        if ch == "\x19":   # Ctrl-Y
-            return self.copy_code()
-        if ch == curses.KEY_F3:
-            S.mouse = not S.mouse
-            self.apply_mouse()
-            self.set_hint("wheel scroll ON (hold Shift to select text)" if S.mouse
-                          else "wheel scroll off: select/copy with the mouse; PgUp/PgDn scroll")
-            return
-        if ch == curses.KEY_F2:
-            S.panel = not S.panel
-            return
         if ch == curses.KEY_F1:
             return self.command("/help")
         if ch == curses.KEY_PPAGE:
@@ -3401,8 +3006,7 @@ class TuiApp:
             self.put(0, 0, "terminal too small (need 50x12)", "err")
             scr.refresh()
             return
-        pw = 38 if (S.panel and W >= 110) else 0
-        cw = W - pw - (1 if pw else 0)
+        cw = W
         tw = W - 6
         rows, crow, ccol = self.layout_input(tw)
         inp_h = min(6, len(rows))
@@ -3426,8 +3030,6 @@ class TuiApp:
         start = max(0, total - ch - self.scroll)
         for i, segs in enumerate(lines[start:start + ch]):
             self.put_segs(top + i, 1, segs, cw - 2)
-        if pw:
-            self.draw_panel(cw + 1, top, ch, pw)
         # input box: status in the top border, cwd in the bottom border
         bk = "warn" if self.busy else "accent"
         by = sep_y + inp_h + 1
@@ -3472,8 +3074,7 @@ class TuiApp:
         else:
             x = 1
             keys = [("Enter", "send"), ("Ctrl-J", "newline"), ("Tab", "complete"), ("PgUp/Dn", "scroll"),
-                    ("Ctrl-Y", "copy code"), ("Ctrl-O", "model"), ("F3", "wheel" if not S.mouse else "select"),
-                    ("F1", "help"), ("Ctrl-C", "stop" if self.busy else "quit")]
+                    ("Ctrl-O", "model"), ("F1", "help"), ("Ctrl-C", "stop" if self.busy else "quit")]
             for n, (k, d) in enumerate(keys):
                 if x + len(k) + len(d) + 4 > W:
                     break
@@ -3516,31 +3117,6 @@ class TuiApp:
         self.put_segs(0, 0, segs, W - len(right))
         self.put(0, W - len(right), right, "hdr_warn" if pct >= 0.85 else "hdr")
 
-    def draw_panel(self, x0, top, h, w):
-        for y in range(top, top + h):
-            self.put(y, x0 - 1, "│", "sep")
-        rule = lambda t: (f"─ {t} " + "─" * max(0, w - len(t) - 6), "title")
-        rows = [rule("ACTIVITY")]
-        recent = list(self.activity)[-max(3, h - 17):]
-        if not recent:
-            rows.append(("  nothing yet", "dim"))
-        for ts, st, name, det in recent:
-            icon = {"ok": "✔", "err": "✘", "warn": "⊘"}[st]
-            rows.append((f" {ts} {icon} {name} {det}", st))
-        rows += [("", "text"), rule("SESSION"),
-                 (f"  steps {S.steps}   tools {S.tool_calls}", "text"),
-                 (f"  tokens out {S.out_tokens}", "text"),
-                 ("", "text"), rule("GUARDS"),
-                 (f"  ● sandbox  {'on' if sandbox_on() else 'OFF'}", "ok" if sandbox_on() else "err"),
-                 (f"  home     {S.home}", "warn" if S.home == "rw" else "text"),
-                 (f"  network  {'on' if S.net else 'off'}", "warn" if S.net else "text"),
-                 (f"  auto-run {'ON' if S.auto else 'off'}", "err" if S.auto else "text"),
-                 (f"  actions  {'text' if S.text else 'native'}", "text"),
-                 (f"  verify   {'on' if S.verify else 'off'}", "text")]
-        if self.files:
-            rows += [("", "text"), rule("TOUCHED")] + [(f"  {f}", "text") for f in self.files]
-        for i, (t, k) in enumerate(rows[:h]):
-            self.put(top + i, x0 + 1, t[:w - 2], k)
 
     def draw_modal(self, H, W):
         m = self.modal
@@ -3619,8 +3195,7 @@ class TuiApp:
         curses.nonl()
         scr.keypad(True)
         scr.timeout(60)
-        self.apply_mouse()
-        self.st = make_styles(S.theme)
+        self.st = make_styles()
 
         def fetch():
             try:
@@ -3708,6 +3283,7 @@ def repl(msgs):
     if readline:
         try:
             readline.write_history_file(HIST)
+            HIST.chmod(0o600)
         except OSError:
             pass
     autosave(msgs)
@@ -3724,20 +3300,18 @@ def main():
                                            f"then {DEFAULT_MODEL})")
     ap.add_argument("--set-default", metavar="MODEL", help="save MODEL as the default model and exit")
     ap.add_argument("--save", action="store_true",
-                    help="also persist this run's model/home/net/timeout/ctx/theme as defaults")
+                    help="also persist this run's model/home/net/timeout/ctx as defaults")
     ap.add_argument("--version", action="version", version=f"anine {VERSION}")
     ap.add_argument("--doctor", action="store_true", help="check Ollama, the model and the sandbox, then exit")
     ap.add_argument("--list-models", action="store_true", help="list installed models and exit")
     ap.add_argument("--show-config", action="store_true", help="print saved config and exit")
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="resume the last session")
-    ap.add_argument("--theme", choices=list(THEMES))
     ap.add_argument("--no-tui", action="store_true", help="plain line-based REPL instead of the full-screen UI")
     ap.add_argument("--plan", action="store_true", help="make the model outline a plan before acting")
     ap.add_argument("--tools", choices=["auto", "native", "text"], default=None,
                     help="how the model acts: native tool calls, text action blocks, or auto (default; falls back to text "
                          "when native calls misbehave)")
     ap.add_argument("--no-verify", action="store_true", help="don't make the model test code it wrote")
-    ap.add_argument("--debug", action="store_true", help="log raw model output to ~/.anine/debug.jsonl")
     ap.add_argument("--home", choices=["off", "ro", "rw"], default=None,
                     help="home directory access inside sandbox (default: ro)")
     ap.add_argument("--deny", action="append", default=[], metavar="PATH",
@@ -3784,14 +3358,10 @@ def main():
     S.timeout = a.timeout or conf.get("timeout", 30)
     S.ctx = a.ctx or conf.get("ctx", 8192)
     S.ctx_auto = not (a.ctx or conf.get("ctx"))
-    S.theme = a.theme or conf.get("theme", "slate")
     S.rules = conf.get("rules", "")
-    S.panel = bool(conf.get("panel", False))
-    S.mouse = bool(conf.get("mouse", False))
     S.toolmode = a.tools or conf.get("toolmode", "auto")
     S.verify = False if a.no_verify else bool(conf.get("verify", True))
     S.think = conf.get("think") if isinstance(conf.get("think"), bool) else None
-    S.debug = a.debug
     S.text_models = list(conf.get("text_models", []))
     S.plan = a.plan
     S.extra_deny = a.deny
@@ -3811,6 +3381,9 @@ def main():
 
     if a.doctor:
         sys.exit(doctor())
+    if not ollama_is_local():
+        print(f"{RED}warning: OLLAMA_HOST is {HOST}, not this machine. Prompts, file contents and tool output "
+              f"are sent there. For a fully local setup use http://127.0.0.1:11434.{RST}", file=sys.stderr)
     check_backend()
     check_sandbox()
     auto_ctx()

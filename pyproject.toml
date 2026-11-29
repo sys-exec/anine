@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anine"
-version = "2.4"
+version = "3.0"
 description = "A local AI assistant for your terminal: works with any Ollama model, runs code in a sandbox, asks before it acts."
 readme = "README.md"
 requires-python = ">=3.9"
